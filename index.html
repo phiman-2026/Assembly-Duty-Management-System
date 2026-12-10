@@ -1186,7 +1186,7 @@ footer.site{color:var(--muted);font-size:13px;text-align:center;padding:10px 20p
 /* =====================================================================
    CONFIG
 ===================================================================== */
-const WEB_APP_URL = "https://script.google.com/macros/s/AKfycby7mdl5tzkjzfwN11CG0iFM-kjF3wjxwBUgBaNOAriFKBKpAaU4st7kFf1-EsLBQM8E/exec";
+const WEB_APP_URL = "https://script.google.com/macros/s/AKfycbyv4ddPdcfAjJUsbkdq7ZnTyVwo_aTo2eR8u18jfR665wx4CAPW5hP54t8k9jRlQFFA/exec";
 
 const LS = { SESSION: 'attendanceSystemSession', CACHE: 'att_v3_cache', INTRO: 'att_v3_intro', HISTORY: 'att_v3_reports', SOUND: 'att_v3_sound' };
 const IDLE_LIMIT_MS = 30 * 60 * 1000;
@@ -1869,6 +1869,7 @@ async function bootstrap() {
   applyInit(res.init);
   renderDashboard(res.dashboard);
   lsSet(LS.CACHE, { settings: res.settings, init: res.init, dashboard: res.dashboard, at: Date.now() });
+  setTimeout(() => Sound.sync(), 6000);
   return res;
 }
 async function refreshInit() {
@@ -2116,7 +2117,7 @@ async function doLogin(e) {
     applyLoggedInUI();
     closeModal('loginModal');
     Sound.sfx('success');
-    setTimeout(() => mascotPop(`ยินดีต้อนรับค่ะ คุณครู${S.user.name.replace(/^(นาย|นางสาว|นาง)\s*/, '').split(' ')[0]}`, 'girl', { burst: true }), 300);
+    setTimeout(() => mascotPop(`ยินดีต้อนรับค่ะ คุณครู${S.user.name.replace(/^(นาย|นางสาว|นาง)\s*/, '').split(' ')[0]}`, 'girl', { speech: 'ยินดีต้อนรับค่ะ คุณครู', burst: true }), 300);
     const next = S.pendingTab || 'check';
     S.pendingTab = null;
     goTab(next);
@@ -2630,24 +2631,30 @@ const Sound = {
     (fx[name] || (() => {}))();
   },
   b64ToBytes(b64) { const bin = atob(b64); const u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return u; },
+  bytesToB64(u) { let s = ''; for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(s); },
+  missing: new Set(), warned: false,
+  key(text, who, voice) {
+    const st = S.settings || {};
+    return [who, voice || (who === 'boy' ? st.ttsBoyVoice : st.ttsGirlVoice) || '', text].join('|');
+  },
   async cacheGet(k) {
-    try { if (!window.caches) return null; const c = await caches.open('kae-voice-v1'); const r = await c.match('https://voice.local/' + encodeURIComponent(k)); return r ? new Uint8Array(await r.arrayBuffer()) : null; } catch (e) { return null; }
+    try { if (!window.caches) return null; const c = await caches.open('kae-voice-v2'); const r = await c.match('https://voice.local/' + encodeURIComponent(k)); return r ? new Uint8Array(await r.arrayBuffer()) : null; } catch (e) { return null; }
   },
   async cachePut(k, u) {
-    try { if (!window.caches) return; const c = await caches.open('kae-voice-v1'); await c.put('https://voice.local/' + encodeURIComponent(k), new Response(u, { headers: { 'Content-Type': 'audio/wav' } })); } catch (e) {}
+    try { if (!window.caches) return; const c = await caches.open('kae-voice-v2'); await c.put('https://voice.local/' + encodeURIComponent(k), new Response(u, { headers: { 'Content-Type': 'audio/wav' } })); } catch (e) {}
   },
-  /** ดึงไฟล์เสียง: หน่วยความจำ > แคชในเครื่อง > เซิร์ฟเวอร์ (Gemini TTS) */
+  remember(k, u) { this.bytes.set(k, u); this.missing.delete(k); this.cachePut(k, u); },
+  /** หาเสียง: หน่วยความจำ > เก็บไว้ในเครื่อง > เซิร์ฟเวอร์ (เฉพาะที่สร้างไว้แล้ว ไม่สร้างใหม่ ไม่เปลืองโควตา) */
   fetchBytes(text, who, voice) {
-    const st = S.settings || {};
-    const v = voice || (who === 'boy' ? st.ttsBoyVoice : st.ttsGirlVoice) || '';
-    const k = [who, v, text].join('|');
+    const k = this.key(text, who, voice);
     if (this.bytes.has(k)) return Promise.resolve(this.bytes.get(k));
     if (this.pending.has(k)) return this.pending.get(k);
     const p = (async () => {
       let u = await this.cacheGet(k);
       if (!u) {
-        const r = await apiPost('tts', { text, who, voice: voice || '' }, { timeout: 60000 });
-        if (!r || !r.success) throw new Error((r && r.msg) || 'สร้างเสียงไม่สำเร็จ');
+        if (this.missing.has(k)) throw Object.assign(new Error('ยังไม่มีเสียงประโยคนี้'), { code: 'MISS' });
+        const r = await apiPost('tts', { text, who, voice: voice || '' }, { timeout: 30000 });
+        if (!r || !r.success) { if (r && r.code === 'MISS') this.missing.add(k); throw Object.assign(new Error((r && r.msg) || 'ไม่มีเสียง'), { code: r && r.code }); }
         u = this.b64ToBytes(r.audio);
         this.cachePut(k, u);
       }
@@ -2658,30 +2665,56 @@ const Sound = {
     p.then(() => this.pending.delete(k), () => this.pending.delete(k));
     return p;
   },
+  /** โหลดเสียงล่วงหน้าเข้าหน่วยความจำ (จากเครื่อง/เซิร์ฟเวอร์เท่านั้น) */
   prefetch(lines) { if (!this.aiReady()) return; lines.forEach(([t, w]) => this.fetchBytes(t, w).catch(() => {})); },
-  /** ให้มาสคอตพูด: เสียง AI + ปากขยับตามความดังของเสียงจริง */
+  /** ให้มาสคอตพูด: ถ้ามีเสียงพร้อมเล่นทันที ถ้ายังไม่มีจะขยับปากเงียบ ๆ ไม่ให้ผู้ใช้ต้องรอ */
   async speak(text, who, svgs, o = {}) {
     svgs = [].concat(svgs || []).filter(Boolean);
     if (!text) return;
     const estimate = Math.min(4500, 400 + Array.from(text).length * 70);
-    if (!this.on || !this.ready || !this.ctx || !this.aiReady()) {
-      svgs.forEach(x => mascotAct(x, 'talking', estimate));
-      if (o.reportError && !this.aiReady()) throw new Error('ยังไม่ได้ตั้งค่า Gemini API Key');
-      return;
-    }
+    const silent = () => svgs.forEach(x => mascotAct(x, 'talking', estimate));
+    if (!this.on || !this.ready || !this.ctx || !this.aiReady()) { silent(); return; }
     const token = ++this.seq;
     try {
-      const u = await this.fetchBytes(text, who, o.voice);
+      const k = this.key(text, who, o.voice);
+      let u = this.bytes.get(k);
+      if (!u) {
+        // รอได้ไม่เกิน 0.9 วินาที — มาช้ากว่านั้นเก็บไว้เล่นครั้งหน้า
+        const late = new Promise(r => setTimeout(() => r(null), o.wait || 900));
+        u = await Promise.race([this.fetchBytes(text, who, o.voice), late]);
+      }
+      if (!u) { silent(); return; }
       if (token !== this.seq || !this.on) return;
-      const buf = await this.ctx.decodeAudioData(u.buffer.slice(u.byteOffset, u.byteOffset + u.byteLength));
+      const buf = await this.ctx.decodeAudioData(u.slice(0).buffer);
       if (token !== this.seq) return;
       this.play(buf, svgs);
       return buf.duration;
     } catch (e) {
-      console.warn('voice:', e.message);
-      svgs.forEach(x => mascotAct(x, 'talking', estimate));
-      if (o.reportError) throw e;
+      if (e.code !== 'MISS' && !this.warned) { this.warned = true; console.warn('voice:', e.message); }
+      silent();
     }
+  },
+  /** ซิงก์เสียงที่สร้างไว้แล้วจากเซิร์ฟเวอร์ลงเครื่อง (ทีละ 8 ประโยค ทำเบื้องหลัง) — เครื่องนี้จะพูดได้ทันทีในครั้งต่อไป */
+  async sync(force) {
+    if (!this.aiReady() || this.syncing) return;
+    const st = S.settings || {}, sig = [st.ttsGirlVoice, st.ttsBoyVoice, VOICE_LINES_VER].join('|');
+    if (!force && lsGet('att_v3_vsync', '') === sig + '|' + todayStr()) return;
+    this.syncing = true;
+    try {
+      const need = [];
+      for (const [t, w] of voiceLines()) {
+        const k = this.key(t, w);
+        const u = this.bytes.get(k) || await this.cacheGet(k);
+        if (u) this.bytes.set(k, u); else need.push([t, w]);
+      }
+      for (let i = 0; i < need.length; i += 8) {
+        const part = need.slice(i, i + 8);
+        const r = await apiPost('ttsBundle', { items: part.map(([text, who]) => ({ text, who })) }, { timeout: 60000 });
+        if (!r || !r.success) break;
+        part.forEach(([t, w], j) => { const k = this.key(t, w); if (r.audio[j]) this.remember(k, this.b64ToBytes(r.audio[j])); else this.missing.add(k); });
+      }
+      lsSet('att_v3_vsync', sig + '|' + todayStr());
+    } catch (e) {} finally { this.syncing = false; }
   },
   stop() { try { if (this.current) this.current.stop(); } catch (e) {} this.current = null; },
   play(buf, svgs) {
@@ -2716,31 +2749,95 @@ const Sound = {
     toast(this.on ? (this.aiReady() ? 'เปิดเสียงน้องแคและน้องแสดแล้ว' : 'เปิดเสียงเอฟเฟกต์แล้ว (เสียงพูดต้องตั้งค่า Gemini API Key ที่หน้าจัดการระบบก่อน)') : 'ปิดเสียงแล้ว', 'info', 3200);
   }
 };
-/** ประโยคที่น้อง ๆ ใช้ประจำ — ใช้สร้างเสียงล่วงหน้าให้พร้อมเล่นทันที */
+/** ประโยคที่น้อง ๆ ใช้ประจำ — ผู้ดูแลระบบกดสร้างครั้งเดียว ทุกเครื่องใช้ร่วมกัน */
+const VOICE_LINES_VER = 2;
 function voiceLines() {
   const L = [];
   const both = t => { L.push([t + 'ค่ะ', 'girl']); L.push([t + 'ครับ', 'boy']); };
-  ['สวัสดีค่ะ คุณครู', 'หนูชื่อน้องแสด ส่วนนี่น้องแคค่ะ', 'มาเช็คแถวเช้านี้ด้วยกันนะคะ', 'พร้อมแล้ว ไปกันเลย!', 'บันทึกเรียบร้อยแล้วค่ะ ขอบคุณคุณครูนะคะ'].forEach(t => L.push([t, 'girl']));
-  ['พวกเราคือดอกจากต้นแคแสด ต้นไม้ประจำโรงเรียนครับ', 'รายงานเสร็จแล้วครับ เปิดดูได้เลย', 'ออกจากระบบแล้ว แล้วพบกันใหม่นะครับ', 'บันทึกวันหยุดเรียบร้อยแล้วครับ'].forEach(t => L.push([t, 'boy']));
+  ['สวัสดีค่ะ คุณครู', 'หนูชื่อน้องแสด ส่วนนี่น้องแคค่ะ', 'มาเช็คแถวเช้านี้ด้วยกันนะคะ', 'พร้อมแล้ว ไปกันเลย!', 'บันทึกเรียบร้อยแล้วค่ะ ขอบคุณคุณครูนะคะ',
+   'ยินดีต้อนรับค่ะ คุณครู', 'ฝึกพูดครบแล้วค่ะ', 'สวัสดีค่ะ หนูชื่อน้องแสด ยินดีที่ได้รู้จักนะคะ'].forEach(t => L.push([t, 'girl']));
+  ['พวกเราคือดอกจากต้นแคแสด ต้นไม้ประจำโรงเรียนครับ', 'รายงานเสร็จแล้วครับ เปิดดูได้เลย', 'ออกจากระบบแล้ว แล้วพบกันใหม่นะครับ', 'บันทึกวันหยุดเรียบร้อยแล้วครับ',
+   'สวัสดีครับ ผมชื่อน้องแค ยินดีที่ได้รู้จักครับ'].forEach(t => L.push([t, 'boy']));
   MASCOT_TIPS.forEach(t => { L.push([t, 'girl']); L.push([t, 'boy']); });
   ['คิกคิก จั๊กจี้', 'เย้! มาเต้นด้วยกัน', 'ว้าว! วันนี้คุณครูดูสดใสมากเลย', 'ขอบคุณที่ดูแลนักเรียนทุกเช้านะ', 'สวัสดียามเช้า', 'สวัสดียามบ่าย', 'สวัสดียามเย็น'].forEach(both);
-  L.push(['หมุนติ้ว ๆ ~', 'girl'], ['หมุนติ้ว ๆ ~', 'boy'], ['โอ๊ย เวียนหัวแล้วค่ะ จิ้มเบา ๆ นะ', 'girl'], ['โอ๊ย เวียนหัวแล้วครับ จิ้มเบา ๆ นะ', 'boy']);
+  L.push(['หมุนติ้ว ๆ ~', 'girl'], ['หมุนติ้ว ๆ ~', 'boy']);
+  ['โอ๊ย เวียนหัวแล้วค่ะ จิ้มเบา ๆ นะ', 'โอ๊ย เวียนหัวแล้วครับ จิ้มเบา ๆ นะ'].forEach((t, i) => L.push([t, i ? 'boy' : 'girl']));
   return L;
 }
 const INTRO_LINES = [['สวัสดีค่ะ คุณครู', 'girl'], ['หนูชื่อน้องแสด ส่วนนี่น้องแคค่ะ', 'girl'], ['พวกเราคือดอกจากต้นแคแสด ต้นไม้ประจำโรงเรียนครับ', 'boy'], ['มาเช็คแถวเช้านี้ด้วยกันนะคะ', 'girl'], ['พร้อมแล้ว ไปกันเลย!', 'girl']];
+
+/** ตัดเสียงยาวที่มีหลายประโยคออกเป็นรายประโยค โดยหาช่วงเงียบ (ลองหลายความยาวจนได้จำนวนตรงกัน) */
+function splitVoice(buf, n) {
+  const d = buf.getChannelData(0), sr = buf.sampleRate, fl = Math.round(sr * 0.02), nf = Math.floor(d.length / fl);
+  const rms = new Float32Array(nf); let peak = 0;
+  for (let f = 0; f < nf; f++) { let s = 0; for (let i = f * fl; i < (f + 1) * fl; i++) s += d[i] * d[i]; rms[f] = Math.sqrt(s / fl); if (rms[f] > peak) peak = rms[f]; }
+  for (const ratio of [0.05, 0.03, 0.08]) {
+    const thr = Math.max(0.004, peak * ratio);
+    for (let gap = 1600; gap >= 260; gap -= 40) {
+      const g = Math.round(gap / 20), segs = [];
+      let st = -1, last = -1, quiet = 0;
+      for (let f = 0; f < nf; f++) {
+        if (rms[f] > thr) { if (st < 0) st = f; last = f; quiet = 0; }
+        else if (st >= 0 && ++quiet >= g) { segs.push([st, last]); st = -1; quiet = 0; }
+      }
+      if (st >= 0) segs.push([st, last]);
+      const real = segs.filter(([x, y]) => (y - x + 1) * 20 >= 180);
+      if (real.length === n) return real.map(([x, y]) => [Math.max(0, (x - 5) * fl), Math.min(d.length, (y + 8) * fl)]);
+    }
+  }
+  return null;
+}
+function wavFromFloat(d, sr) {
+  const n = d.length, out = new DataView(new ArrayBuffer(44 + n * 2));
+  const w = (o, t) => { for (let i = 0; i < t.length; i++) out.setUint8(o + i, t.charCodeAt(i)); };
+  w(0, 'RIFF'); out.setUint32(4, 36 + n * 2, true); w(8, 'WAVE'); w(12, 'fmt '); out.setUint32(16, 16, true); out.setUint16(20, 1, true); out.setUint16(22, 1, true);
+  out.setUint32(24, sr, true); out.setUint32(28, sr * 2, true); out.setUint16(32, 2, true); out.setUint16(34, 16, true); w(36, 'data'); out.setUint32(40, n * 2, true);
+  for (let i = 0; i < n; i++) { const v = Math.max(-1, Math.min(1, d[i])); out.setInt16(44 + i * 2, v < 0 ? v * 0x8000 : v * 0x7fff, true); }
+  return new Uint8Array(out.buffer);
+}
+/**
+ * สร้างเสียงประจำทั้งหมด — ประหยัดโควตา: ให้ Gemini อ่านทีละชุด (ชุดละไม่เกิน 10 ประโยคในคำขอเดียว)
+ * แล้วตัดเป็นรายประโยคในเบราว์เซอร์ เก็บลง Drive ให้ทุกเครื่องใช้ร่วมกัน
+ */
 async function prewarmVoices() {
   if (!Sound.aiReady()) return alertBox('ยังไม่ได้ตั้งค่าเสียง AI', 'ใส่ Gemini API Key แล้วกดบันทึกการตั้งค่าก่อน', 'warning');
+  Sound.unlock();
   const lines = voiceLines();
-  let ok = 0, fail = 0, lastErr = '';
-  loading(true, 'น้องแคกับน้องแสดกำลังฝึกพูด', `0 / ${lines.length}`);
+  loading(true, 'น้องแคกับน้องแสดกำลังตรวจเสียงที่มีอยู่', '');
   $('loadingMascot').innerHTML = mascotPair({ mood: 'happy', cls: 'idle talking' });
-  for (let i = 0; i < lines.length; i++) {
-    try { await Sound.fetchBytes(lines[i][0], lines[i][1]); ok++; } catch (e) { fail++; lastErr = e.message; if (/โควตา|ถี่เกินไป|401|403|429/.test(e.message)) break; }
-    $('loadingSub').textContent = `${i + 1} / ${lines.length}  ${lines[i][0].slice(0, 28)}`;
+  await Sound.sync(true);
+  const need = [];
+  for (const [t, w] of lines) if (!Sound.bytes.has(Sound.key(t, w))) need.push([t, w]);
+  if (!need.length) { loading(false); Sound.sfx('success'); return mascotPop('เสียงครบทุกประโยคแล้ว', 'girl', { burst: true, speech: 'ฝึกพูดครบแล้วค่ะ' }); }
+  const packs = [];
+  ['girl', 'boy'].forEach(who => { const my = need.filter(x => x[1] === who).map(x => x[0]); for (let i = 0; i < my.length; i += 10) packs.push({ who, lines: my.slice(i, i + 10) }); });
+  let ok = 0, failed = 0, stopMsg = '';
+  for (let i = 0; i < packs.length; i++) {
+    const pk = packs[i];
+    if (i > 0) for (let sec = 22; sec > 0; sec--) { $('loadingSub').textContent = `ชุดที่ ${i + 1}/${packs.length} จะเริ่มใน ${sec} วินาที (เว้นระยะตามโควตาฟรีของ Gemini)`; await sleep(1000); }
+    $('loadingSub').textContent = `กำลังสร้างเสียง${pk.who === 'boy' ? 'น้องแค' : 'น้องแสด'} ชุดที่ ${i + 1}/${packs.length} (${pk.lines.length} ประโยค)`;
+    let r;
+    try { r = await apiPost('ttsPack', { pin: S.user.pin, who: pk.who, lines: pk.lines }, { timeout: 120000 }); } catch (e) { r = { success: false, msg: e.message }; }
+    if (!r.success) { stopMsg = r.msg || 'สร้างเสียงไม่สำเร็จ'; if (r.code === 'QUOTA' || r.code === 'AUTH' || r.code === 'NOKEY') break; failed += pk.lines.length; continue; }
+    try {
+      const u = Sound.b64ToBytes(r.audio);
+      const buf = await Sound.ctx.decodeAudioData(u.buffer);
+      const segs = splitVoice(buf, pk.lines.length);
+      if (!segs) { failed += pk.lines.length; stopMsg = 'ตัดเสียงชุดหนึ่งไม่ได้ (Gemini อ่านไม่เว้นช่วง) กดสร้างอีกครั้งภายหลังได้'; continue; }
+      const d = buf.getChannelData(0), items = [];
+      segs.forEach(([x, y], j) => {
+        const wav = wavFromFloat(d.subarray(x, y), buf.sampleRate);
+        Sound.remember(Sound.key(pk.lines[j], pk.who), wav);
+        items.push({ text: pk.lines[j], audio: Sound.bytesToB64(wav) });
+      });
+      await apiPost('ttsStore', { pin: S.user.pin, who: pk.who, items }, { timeout: 120000 });
+      ok += items.length;
+    } catch (e) { failed += pk.lines.length; stopMsg = e.message; }
   }
   loading(false);
-  if (fail) alertBox('สร้างเสียงได้บางส่วน', `สำเร็จ ${ok} ประโยค ไม่สำเร็จ ${fail} ประโยค\n${lastErr}`, 'warning');
-  else { Sound.sfx('success'); mascotPop(`ฝึกพูดครบ ${ok} ประโยคแล้วค่ะ`, 'girl', { burst: true }); }
+  const total = lines.length - need.length + ok;
+  if (ok === need.length) { Sound.sfx('success'); mascotPop(`เสียงครบ ${total} ประโยคแล้ว`, 'girl', { burst: true, speech: 'ฝึกพูดครบแล้วค่ะ' }); }
+  else alertBox('สร้างเสียงได้บางส่วน', `มีเสียงแล้ว ${total} จาก ${lines.length} ประโยค\n${stopMsg}\n\nกดปุ่มนี้อีกครั้งภายหลัง ระบบจะสร้างเฉพาะประโยคที่ยังขาด`, 'warning');
 }
 async function testVoice(who) {
   Sound.unlock();
@@ -2748,9 +2845,20 @@ async function testVoice(who) {
   const voice = $(who === 'boy' ? 'set-ttsBoyVoice' : 'set-ttsGirlVoice').value;
   const text = who === 'boy' ? 'สวัสดีครับ ผมชื่อน้องแค ยินดีที่ได้รู้จักครับ' : 'สวัสดีค่ะ หนูชื่อน้องแสด ยินดีที่ได้รู้จักนะคะ';
   const btn = $(who === 'boy' ? 'ttsTestBoy' : 'ttsTestGirl');
-  setBtnBusy(btn, true, 'กำลังสร้างเสียง...');
-  try { if (!Sound.on) { Sound.on = true; lsSet(LS.SOUND, true); updateSoundBtn(); } await Sound.speak(text, who, null, { voice, reportError: true }); }
-  catch (e) { alertBox('สร้างเสียงไม่สำเร็จ', e.message, 'error'); }
+  setBtnBusy(btn, true, 'กำลังเตรียมเสียง...');
+  try {
+    if (!Sound.on) { Sound.on = true; lsSet(LS.SOUND, true); updateSoundBtn(); }
+    const k = Sound.key(text, who, voice);
+    let u = Sound.bytes.get(k) || await Sound.cacheGet(k);
+    if (!u) {
+      const r = await apiPost('tts', { text, who, voice, live: true, pin: S.user && S.user.pin }, { timeout: 60000 });
+      if (!r.success) throw new Error(r.msg);
+      u = Sound.b64ToBytes(r.audio); Sound.remember(k, u);
+    }
+    Sound.bytes.set(k, u);
+    const box = document.querySelector('.brand-mascot svg');
+    await Sound.speak(text, who, box, { voice, wait: 5000 });
+  } catch (e) { alertBox('ฟังเสียงไม่ได้', e.message, 'error'); }
   finally { setBtnBusy(btn, false); }
 }
 function updateSoundBtn() {
@@ -2781,7 +2889,7 @@ function mascotPop(text, who = 'girl', o = {}) {
   el.innerHTML = `<div class="mpop-say">${esc(text)}</div><div class="mpop-m">${mascotSVG({ gender: who, mood: o.mood || 'happy', prop: who === 'boy' ? 'clipboard' : null, cls: 'idle ticked ' + (o.act || 'cheer'), sparkle: true })}</div>`;
   el.classList.remove('show'); void el.offsetWidth; el.classList.add('show');
   const svg = el.querySelector('svg');
-  setTimeout(() => Sound.speak(text, who, svg), 250);
+  setTimeout(() => Sound.speak(o.speech || text, who, svg), 250);
   if (o.burst) setTimeout(() => { const r = el.getBoundingClientRect(); petalBurst(r.right - 60, r.bottom - 120); }, 350);
   clearTimeout(el._t); el._t = setTimeout(() => el.classList.remove('show'), o.ms || 4300);
 }
@@ -3175,7 +3283,7 @@ async function saveSettings() {
     $('set-geminiKey').value = '';
     const c = lsGet(LS.CACHE, {}); c.settings = S.settings; lsSet(LS.CACHE, c);
     toast(res.msg, 'success');
-    if (gk && gk !== '-' && S.settings.ttsReady) setTimeout(() => testVoice('girl'), 400);
+    if (gk && gk !== '-' && S.settings.ttsReady && await confirmBox({ title: 'สร้างเสียงประจำเลยไหม?', text: 'ระบบจะให้น้องแคและน้องแสดฝึกพูดประโยคประจำทั้งหมด ใช้โควตา Gemini ประมาณ 6 ครั้ง และเวลาราว 2–3 นาที ทำครั้งเดียวทุกเครื่องใช้ร่วมกัน', confirmButtonText: 'สร้างเลย' })) prewarmVoices();
   } catch (e) { if (!e.handled) alertBox('บันทึกไม่สำเร็จ', e.message, 'error'); }
   finally { setBtnBusy(btn, false); }
 }
